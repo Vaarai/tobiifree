@@ -63,9 +63,16 @@ follow. `--timeout-ms MS` overrides the server's auto-stop for this follow
 counts the moves, the samples within N° and the pointer moves by the person.
 
 `--glide-ms N`: a needed move glides from the cursor to the gaze over N ms
-instead of jumping (`--glide-curve inout`, cubic, by default; or `in`). Both
-curves start slowly, so a touch that turns out to be a tap and stops the
-follow early has barely moved the cursor. If the gaze target changes
+instead of jumping (`--glide-curve inout`, cubic, by default; or `in`).
+Once a follow has decided a real move (≥ 1 px; that is when `--notify-hid`
+tells the keyboard), the touch is a jump and completes: a release
+(`follow-stop`) during the glide lands the cursor at once at the glide's
+target plus whatever the person has moved the pointer since we last set it,
+so a trackpad motion already started carries on from the landing (the stop
+summary says `landed on release`). A touch either moves nothing and sends
+no notification (a tap clicks as usual), or makes a full jump; never half a
+glide with the click eaten. Other stops (timeout, daemon lost, superseded,
+exiting) leave the cursor where the glide was. If the gaze target changes
 mid-glide, the glide retargets with a continuous position and the same end
 time. Steps every `--glide-step-ms` (server option, 8 ms ≈ 120 Hz; a
 Hyprland move costs ~0.4 ms, measured 0.44 ms avg at 120 Hz, 0.31 ms at

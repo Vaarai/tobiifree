@@ -223,6 +223,11 @@ const Follow = struct {
     /// and whether it passed the min distance gate.
     seed_age_ms: ?f64 = null,
     seed_moved: bool = false,
+    /// A real move (≥ 1 px) was decided: the touch is a jump, it completes
+    /// on release (follow.releaseLanding).
+    decided: bool = false,
+    /// Where the release landed a move under way, for the summary.
+    landed_on_release: ?[2]f64 = null,
 };
 
 const Server = struct {
@@ -657,6 +662,7 @@ const Server = struct {
     fn moveTo(self: *Server, f: *Follow, px: [2]f64, tau: f64) void {
         const now = nowNs();
         const cur = if (f.glide) |g| g.at(now) else f.easer.pos;
+        if (@abs(px[0] - cur[0]) >= 1 or @abs(px[1] - cur[1]) >= 1) f.decided = true;
         if (f.notify.take(cur, px)) {
             f.notify_ok = self.hid.send(hid.CMD_MOVED);
             f.notify_ms = msSince(f.session.started_ns, nowNs());
@@ -737,6 +743,7 @@ const Server = struct {
         var f = self.follow orelse return;
         self.follow = null;
         defer f.mons.deinit();
+        if (why == .release) self.landOnRelease(&f);
         const now = nowNs();
         const s = f.session;
         var buf: [768]u8 = undefined;
@@ -751,11 +758,12 @@ const Server = struct {
             std.fmt.bufPrint(&sb, "{s} {d:.0} ms old", .{ if (f.seed_moved) "moved" else "within min distance", a }) catch "?"
         else
             "none";
-        const msg = std.fmt.bufPrint(&buf, "stopped ({s}) after {d:.2} s at {d:.0},{d:.0}: {s} filter, seed {s}, {d} fixations, {d} updates, {d} moves, {d} within {d:.1} deg, {d} pointer moves by the person, {d} glides, HID {s}{s}; first move {d:.1} ms after start; move {d:.3} ms avg / {d:.3} max; sample→cursor {d:.2} ms avg", .{
+        const msg = std.fmt.bufPrint(&buf, "stopped ({s}) after {d:.2} s at {d:.0},{d:.0}{s}: {s} filter, seed {s}, {d} fixations, {d} updates, {d} moves, {d} within {d:.1} deg, {d} pointer moves by the person, {d} glides, HID {s}{s}; first move {d:.1} ms after start; move {d:.3} ms avg / {d:.3} max; sample→cursor {d:.2} ms avg", .{
             @tagName(why),
             msSince(s.started_ns, now) / 1000,
             f.last_sent[0],
             f.last_sent[1],
+            if (f.landed_on_release != null) " (landed on release)" else "",
             @tagName(self.opts.follow_filter),
             seed_txt,
             f.fixations,
@@ -773,6 +781,25 @@ const Server = struct {
             if (s.lag_n > 0) @as(f64, @floatFromInt(s.lag_ns_sum)) / @as(f64, @floatFromInt(s.lag_n)) / 1e6 else 0,
         }) catch "stopped";
         if (j) |jj| self.finish(jj, msg) else log.info("follow: {s}", .{msg});
+    }
+
+    /// Release during a decided move: land at once at its target plus the
+    /// person's pointer delta (follow.releaseLanding).
+    fn landOnRelease(self: *Server, f: *Follow) void {
+        const in_flight: ?[2]f64 = if (f.glide) |g| g.to else if (!f.easer.done()) f.easer.target else null;
+        const cursor: ?[2]f64 = if (f.session.dry) null else self.backend.cursorPos() catch null;
+        const p = follow.releaseLanding(f.decided, in_flight, f.last_sent, cursor) orelse return;
+        f.glide = null;
+        f.easer = follow.Easer.init(p);
+        if (p[0] == f.last_sent[0] and p[1] == f.last_sent[1]) return;
+        const t0 = nowNs();
+        if (!f.session.dry) self.backend.moveCursor(p[0], p[1]) catch |err| {
+            log.warn("follow: landing move failed ({})", .{err});
+            return;
+        };
+        f.last_sent = p;
+        f.landed_on_release = p;
+        f.session.recordMove(t0, nowNs());
     }
 
     fn finish(_: *Server, j: Jump, msg: []const u8) void {
