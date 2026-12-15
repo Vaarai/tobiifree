@@ -113,8 +113,15 @@ Filter, `--follow-filter`:
   `--saccade-tau-ms` (0) to a new one, `--first-tau-ms` (60) first move.
   Stiller, but the dead zone felt uncomfortable in use.
 
-At follow start the monitor layout is read once (with `fixation`, the
-current fixation seeds the filter). The stop reply and the log give a
+At follow start the monitor layout is read once. With `fixation`, the
+current fixation seeds the filter. With `device`, the newest valid
+device-filtered sample seeds the follow if it is at most
+`--seed-max-age-ms` old (60 ms, about two sample periods; 0: off): it goes
+through the same min distance gate, glide and HID notification as any
+sample, so a rest shorter than the ~30 ms sample period still moves the
+cursor instead of ending before the first sample. Older samples are not
+used (the eye may have moved since). The start reply and the stop summary
+say the seed's age and whether it moved the cursor. The stop reply and the log give a
 summary: updates, moves, time to the first move, Hyprland move cost. Live,
 `device` at 33 Hz: 33 moves/s, 0.54 ms avg / 0.87 ms max per move, sample
 arrival → cursor moved 0.54 ms (Hyprland's socket takes one request per

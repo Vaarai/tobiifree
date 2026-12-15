@@ -268,6 +268,18 @@ pub fn farEnough(cur: [2]f64, target: [2]f64, mm_per_px: [2]f64, view_mm: f64, m
     return std.math.radiansToDegrees(std.math.atan2(@sqrt(dx * dx + dy * dy), v)) > min_deg;
 }
 
+/// Device-filter follow start: the newest sample of `ring` (filtered gaze,
+/// valid samples only) if it is at most `max_age_ms` old at `now_ns`, so a
+/// rest shorter than the sample period still moves the cursor. Null: no
+/// sample, too old, from the future (clock mix-up), or `max_age_ms` <= 0.
+pub fn seedPick(ring: *const select.Ring, now_ns: i64, max_age_ms: f64) ?select.Sample {
+    if (!(max_age_ms > 0) or ring.len() == 0) return null;
+    const s = ring.back(0);
+    const age_ms = @as(f64, @floatFromInt(now_ns - s.t_ns)) / 1e6;
+    if (age_ms < 0 or age_ms > max_age_ms) return null;
+    return s;
+}
+
 pub const StopReason = enum { release, timeout, daemon_lost, move_failed, superseded, exiting };
 
 /// Follow session bookkeeping: the safety timeout for a missed release.
@@ -509,6 +521,26 @@ test "notify once: first real move only, not when nothing moves, never dry or di
     try testing.expect(!d.take(.{ 0, 0 }, .{ 500, 500 }));
     var off = NotifyOnce{ .enabled = false, .dry = false };
     try testing.expect(!off.take(.{ 0, 0 }, .{ 500, 500 }));
+}
+
+test "seed pick: newest valid sample if fresh enough" {
+    var r = select.Ring{};
+    try testing.expectEqual(@as(?select.Sample, null), seedPick(&r, 1000 * MS, 60));
+    r.push(sm(900, 0.2, 0.2));
+    r.push(sm(970, 0.6, 0.4));
+    const s = seedPick(&r, 1000 * MS, 60).?;
+    try testing.expectEqual(@as(f64, 0.6), s.x);
+    try testing.expectEqual(@as(i64, 970 * MS), s.t_ns);
+    // Exactly at the limit: still taken; one ms past: not.
+    try testing.expect(seedPick(&r, 1030 * MS, 60) != null);
+    try testing.expectEqual(@as(?select.Sample, null), seedPick(&r, 1031 * MS, 60));
+    // Never an older sample when the newest is stale.
+    try testing.expectEqual(@as(?select.Sample, null), seedPick(&r, 1100 * MS, 60));
+    // Disabled, or a sample stamped after now.
+    try testing.expectEqual(@as(?select.Sample, null), seedPick(&r, 1000 * MS, 0));
+    try testing.expectEqual(@as(?select.Sample, null), seedPick(&r, 960 * MS, 60));
+    r.clear();
+    try testing.expectEqual(@as(?select.Sample, null), seedPick(&r, 1000 * MS, 60));
 }
 
 test "session timeout and stats" {
