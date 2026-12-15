@@ -28,6 +28,7 @@ const gaze = @import("gaze.zig");
 const follow = @import("follow.zig");
 const output_id = @import("output_id");
 const hid = @import("hid.zig");
+const correction = @import("correction.zig");
 const Backend = @import("backend.zig").Backend;
 const Hyprland = @import("backend.zig").Hyprland;
 
@@ -233,6 +234,9 @@ const Server = struct {
     corrected: ?bool = null,
     pending: ?Jump = null,
     follow: ?Follow = null,
+    /// After a follow that moved the cursor: the person's corrections
+    /// (correction.zig), until DURATION_MS or the next gaze move.
+    watch: ?correction.Watch = null,
     hid: hid.Notifier,
     /// Last output resolution logged.
     out_note: [512]u8 = undefined,
@@ -321,6 +325,7 @@ const Server = struct {
                 timeout_ms = minTimeout(timeout_ms, @max(0, @divFloor(f.session.deadline() - now, std.time.ns_per_ms) + 1));
                 if (!f.easer.done() or f.glide != null) timeout_ms = minTimeout(timeout_ms, self.opts.ease.tick_ms);
             }
+            if (self.watch) |w| timeout_ms = minTimeout(timeout_ms, @max(0, @divFloor(w.nextPoll() - now, std.time.ns_per_ms) + 1));
 
             var fds: [3]posix.pollfd = .{
                 .{ .fd = self.sig_fd, .events = posix.POLL.IN, .revents = 0 },
@@ -357,6 +362,7 @@ const Server = struct {
             if (self.follow) |f| {
                 if (f.session.expired(nowNs())) self.stopFollow(.timeout, null) else self.followStep(null);
             }
+            if (self.watch) |w| if (nowNs() >= w.nextPoll()) self.pollWatch(false);
         }
     }
 
@@ -466,6 +472,7 @@ const Server = struct {
             const msg = std.fmt.bufPrint(&out_buf, "target {s} [dry run] latency {d:.2} ms", .{ detail, msSince(j.t_start, nowNs()) }) catch "target";
             return self.finish(j, msg);
         }
+        self.pollWatch(true);
         self.backend.moveCursor(p[0], p[1]) catch |err| {
             const msg = std.fmt.bufPrint(&out_buf, "noop move failed ({}) for {s}", .{ err, detail }) catch "noop";
             return self.finish(j, msg);
@@ -691,6 +698,7 @@ const Server = struct {
         if (p[0] == f.last_sent[0] and p[1] == f.last_sent[1]) return;
         f.last_sent = p;
         if (!f.session.dry) {
+            self.pollWatch(true);
             self.backend.moveCursor(p[0], p[1]) catch |err| {
                 log.warn("follow: move failed ({})", .{err});
                 return self.stopFollow(.move_failed, null);
@@ -738,6 +746,28 @@ const Server = struct {
             if (s.lag_n > 0) @as(f64, @floatFromInt(s.lag_ns_sum)) / @as(f64, @floatFromInt(s.lag_n)) / 1e6 else 0,
         }) catch "stopped";
         if (j) |jj| self.finish(jj, msg) else log.info("follow: {s}", .{msg});
+        if (why == .release and !s.dry and s.moves > 0) {
+            self.pollWatch(true); // a previous watch, if any, ends here
+            self.watch = correction.Watch.start(f.last_sent, now, f.mm_per_px);
+        }
+    }
+
+    /// Read the cursor for the correction watch and log its line when it
+    /// is over. `end`: the watch ends now (the gaze is about to move the
+    /// cursor, or a new watch starts).
+    fn pollWatch(self: *Server, end: bool) void {
+        const w = if (self.watch) |*ww| ww else return;
+        const now = nowNs();
+        const p = self.backend.cursorPos() catch |err| {
+            log.warn("follow-correction: cursor position unreadable ({}), dropped", .{err});
+            self.watch = null;
+            return;
+        };
+        w.add(p, now);
+        if (!end and !w.done(now)) return;
+        var buf: [256]u8 = undefined;
+        log.info("follow-correction: {s}", .{w.format(&buf, !w.done(now))});
+        self.watch = null;
     }
 
     fn finish(_: *Server, j: Jump, msg: []const u8) void {
@@ -1067,4 +1097,5 @@ test {
     _ = gaze;
     _ = follow;
     _ = hid;
+    _ = correction;
 }
