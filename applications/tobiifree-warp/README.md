@@ -97,6 +97,15 @@ hl.bind("F19", hl.dsp.exec_cmd("tobiifree-warp follow-start --min-distance-deg 5
 hl.bind("F19", hl.dsp.exec_cmd("tobiifree-warp follow-stop"), { release = true, ignore_mods = true })
 ```
 
+Landing metric: after a release that moved the cursor, the server polls
+the cursor (Hyprland `cursorpos`, every 20 ms) for 1.5 s and logs one line,
+`follow-correction: landed at X,Y; person moved N px path / D px net (D mm)
+in 1.5 s; first motion after T ms` (mm with tobii.json's screen size). A new
+follow-start does not end it (touching the trackpad again to correct starts
+one); the next gaze move of the cursor does, and the line then ends with
+`cut by a gaze move`. Pointer moves by anything else (e.g. a compositor
+warp on a workspace switch) count as the person's.
+
 Safety: follow stops by itself after `--follow-timeout-ms` (10 s; a missed
 release), when tobiifreed goes away, or when a move fails. A new
 `follow-start` replaces a running follow.
