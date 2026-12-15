@@ -119,6 +119,9 @@ const Opts = struct {
     follow_filter: enum { device, fixation } = .device,
     /// Follow stops by itself after this long (missed key release).
     follow_timeout_ms: i64 = 10_000,
+    /// device filter: at follow start, go to the newest filtered sample if
+    /// it is at most this old (0: wait for the next sample).
+    seed_max_age_ms: f64 = 60,
     /// Keyboard to notify on follow-start --notify-hid.
     hid: hid.Config = .{},
 };
@@ -216,6 +219,15 @@ const Follow = struct {
     /// When the notification went out (or failed), for the summary.
     notify_ms: ?f64 = null,
     notify_ok: bool = false,
+    /// device filter: age of the sample the follow started from (seed),
+    /// and whether it passed the min distance gate.
+    seed_age_ms: ?f64 = null,
+    seed_moved: bool = false,
+    /// A real move (≥ 1 px) was decided: the touch is a jump, it completes
+    /// on release (follow.releaseLanding).
+    decided: bool = false,
+    /// Where the release landed a move under way, for the summary.
+    landed_on_release: ?[2]f64 = null,
 };
 
 const Server = struct {
@@ -223,6 +235,9 @@ const Server = struct {
     opts: Opts,
     backend: Backend,
     ring: select.Ring = .{},
+    /// Valid device-filtered samples (follow's device filter): the seed of
+    /// a follow start.
+    ring_filtered: select.Ring = .{},
     src: ?SocketSource = null,
     /// Backoff between daemon connection attempts.
     retry_ms: i64 = 250,
@@ -269,8 +284,9 @@ const Server = struct {
             self.ring.push(g);
             if (self.follow != null and self.opts.follow_filter == .fixation) self.followSample(g);
         }
-        if (self.follow != null and self.opts.follow_filter == .device) {
-            if (gaze.toSampleP(s, t, .filtered)) |g| self.followDevice(g);
+        if (gaze.toSampleP(s, t, .filtered)) |g| {
+            self.ring_filtered.push(g);
+            if (self.follow != null and self.opts.follow_filter == .device) self.followDevice(g);
         }
     }
 
@@ -295,6 +311,7 @@ const Server = struct {
         if (self.src) |*s| s.deinit();
         self.src = null;
         self.ring.clear();
+        self.ring_filtered.clear();
         self.samples_flowing = false;
         self.next_retry = now + self.retry_ms * std.time.ns_per_ms;
         log.info("tobiifreed connection lost, reconnecting", .{});
@@ -350,6 +367,7 @@ const Server = struct {
             if (self.src != null and self.samples_flowing and nowNs() - self.last_sample > QUIET_MS * std.time.ns_per_ms) {
                 self.samples_flowing = false;
                 self.ring.clear();
+                self.ring_filtered.clear();
                 log.info("no gaze samples for {d} s (tracker unplugged?)", .{QUIET_MS / 1000});
             }
             if (fds[1].revents & posix.POLL.IN != 0) self.accept();
@@ -574,14 +592,30 @@ const Server = struct {
             },
             else => {},
         };
+        // device: the newest filtered sample, if fresh, through the same gate
+        // and move as every sample (a rest shorter than the ~30 ms sample
+        // period would otherwise end before the first one).
+        if (self.opts.follow_filter == .device) if (follow.seedPick(&self.ring_filtered, nowNs(), self.opts.seed_max_age_ms)) |g| {
+            f.seed_age_ms = msSince(g.t_ns, nowNs());
+            const px = layout.mapNorm(mon, g.x, g.y);
+            if (self.followGate(f, px, g.view_mm)) {
+                self.moveTo(f, px, 0);
+                f.seed_moved = true;
+                seeded = true;
+            }
+        };
         var min_buf: [48]u8 = undefined;
         const min_txt = std.fmt.bufPrint(&min_buf, "{s}{s}{s}", .{
             if (j.min_deg > 0) ", min distance" else "",
             if (j.glide_ms > 0) ", glide" else "",
             if (j.notify) ", HID notify" else "",
         }) catch "";
-        const msg = std.fmt.bufPrint(&msg_buf, "following on {s} from {d:.0},{d:.0}{s}{s}{s}", .{
-            mon.name, cur[0], cur[1], min_txt, if (seeded or self.opts.follow_filter == .device) "" else ", waiting for a fixation", if (j.dry) " [dry run]" else "",
+        var seed_buf: [48]u8 = undefined;
+        const seed_txt = if (f.seed_age_ms) |a|
+            std.fmt.bufPrint(&seed_buf, ", seed {d:.0} ms old{s}", .{ a, if (f.seed_moved) "" else " (within min distance)" }) catch ""
+        else if (self.opts.follow_filter == .device) ", no fresh seed" else "";
+        const msg = std.fmt.bufPrint(&msg_buf, "following on {s} from {d:.0},{d:.0}{s}{s}{s}{s}", .{
+            mon.name, cur[0], cur[1], min_txt, seed_txt, if (seeded or self.opts.follow_filter == .device) "" else ", waiting for a fixation", if (j.dry) " [dry run]" else "",
         }) catch "following";
         self.finish(j, msg);
         if (seeded) self.followStep(null);
@@ -628,6 +662,7 @@ const Server = struct {
     fn moveTo(self: *Server, f: *Follow, px: [2]f64, tau: f64) void {
         const now = nowNs();
         const cur = if (f.glide) |g| g.at(now) else f.easer.pos;
+        if (@abs(px[0] - cur[0]) >= 1 or @abs(px[1] - cur[1]) >= 1) f.decided = true;
         if (f.notify.take(cur, px)) {
             f.notify_ok = self.hid.send(hid.CMD_MOVED);
             f.notify_ms = msSince(f.session.started_ns, nowNs());
@@ -708,6 +743,7 @@ const Server = struct {
         var f = self.follow orelse return;
         self.follow = null;
         defer f.mons.deinit();
+        if (why == .release) self.landOnRelease(&f);
         const now = nowNs();
         const s = f.session;
         var buf: [768]u8 = undefined;
@@ -717,12 +753,19 @@ const Server = struct {
         else
             "not sent (no move)";
         const first_ms = if (s.first_move_ns) |t| msSince(s.started_ns, t) else -1;
-        const msg = std.fmt.bufPrint(&buf, "stopped ({s}) after {d:.2} s at {d:.0},{d:.0}: {s} filter, {d} fixations, {d} updates, {d} moves, {d} within {d:.1} deg, {d} pointer moves by the person, {d} glides, HID {s}{s}; first move {d:.1} ms after start; move {d:.3} ms avg / {d:.3} max; sample→cursor {d:.2} ms avg", .{
+        var sb: [48]u8 = undefined;
+        const seed_txt = if (f.seed_age_ms) |a|
+            std.fmt.bufPrint(&sb, "{s} {d:.0} ms old", .{ if (f.seed_moved) "moved" else "within min distance", a }) catch "?"
+        else
+            "none";
+        const msg = std.fmt.bufPrint(&buf, "stopped ({s}) after {d:.2} s at {d:.0},{d:.0}{s}: {s} filter, seed {s}, {d} fixations, {d} updates, {d} moves, {d} within {d:.1} deg, {d} pointer moves by the person, {d} glides, HID {s}{s}; first move {d:.1} ms after start; move {d:.3} ms avg / {d:.3} max; sample→cursor {d:.2} ms avg", .{
             @tagName(why),
             msSince(s.started_ns, now) / 1000,
             f.last_sent[0],
             f.last_sent[1],
+            if (f.landed_on_release != null) " (landed on release)" else "",
             @tagName(self.opts.follow_filter),
+            seed_txt,
             f.fixations,
             f.updates,
             s.moves,
@@ -738,6 +781,25 @@ const Server = struct {
             if (s.lag_n > 0) @as(f64, @floatFromInt(s.lag_ns_sum)) / @as(f64, @floatFromInt(s.lag_n)) / 1e6 else 0,
         }) catch "stopped";
         if (j) |jj| self.finish(jj, msg) else log.info("follow: {s}", .{msg});
+    }
+
+    /// Release during a decided move: land at once at its target plus the
+    /// person's pointer delta (follow.releaseLanding).
+    fn landOnRelease(self: *Server, f: *Follow) void {
+        const in_flight: ?[2]f64 = if (f.glide) |g| g.to else if (!f.easer.done()) f.easer.target else null;
+        const cursor: ?[2]f64 = if (f.session.dry) null else self.backend.cursorPos() catch null;
+        const p = follow.releaseLanding(f.decided, in_flight, f.last_sent, cursor) orelse return;
+        f.glide = null;
+        f.easer = follow.Easer.init(p);
+        if (p[0] == f.last_sent[0] and p[1] == f.last_sent[1]) return;
+        const t0 = nowNs();
+        if (!f.session.dry) self.backend.moveCursor(p[0], p[1]) catch |err| {
+            log.warn("follow: landing move failed ({})", .{err});
+            return;
+        };
+        f.last_sent = p;
+        f.landed_on_release = p;
+        f.session.recordMove(t0, nowNs());
     }
 
     fn finish(_: *Server, j: Jump, msg: []const u8) void {
@@ -840,8 +902,8 @@ fn serve(gpa: std.mem.Allocator, opts_in: Opts) u8 {
     g_server = &srv;
     defer srv.deinit();
 
-    log.info("follow: filter {s}; fixation filter: radius {d:.2} deg, deadband {d:.2} deg, confirm {d}, window {d}, tau fixation {d:.0} / saccade {d:.0} / first {d:.0} ms, timeout {d} ms", .{
-        @tagName(opts.follow_filter), opts.filter.radius_deg, opts.filter.deadband_deg, opts.filter.confirm, opts.filter.window, opts.ease.fix_tau_ms, opts.ease.saccade_tau_ms, opts.ease.first_tau_ms, opts.follow_timeout_ms,
+    log.info("follow: filter {s}, seed max age {d:.0} ms; fixation filter: radius {d:.2} deg, deadband {d:.2} deg, confirm {d}, window {d}, tau fixation {d:.0} / saccade {d:.0} / first {d:.0} ms, timeout {d} ms", .{
+        @tagName(opts.follow_filter), opts.seed_max_age_ms, opts.filter.radius_deg, opts.filter.deadband_deg, opts.filter.confirm, opts.filter.window, opts.ease.fix_tau_ms, opts.ease.saccade_tau_ms, opts.ease.first_tau_ms, opts.follow_timeout_ms,
     });
     log.info("listening on {s}; output {s}, window {d:.0} ms, max dispersion {d:.2} deg, settle {d:.0} ms, display {d:.0}x{d:.0} mm{s}", .{
         path,
@@ -890,6 +952,8 @@ const usage =
     \\  --follow-filter MODE      device: the device-filtered gaze of every sample, as
     \\                            tobiifree-overlay draws it (default); fixation: the
     \\                            fixation filter below
+    \\  --seed-max-age-ms MS      device filter: at follow start, go to the newest
+    \\                            sample if at most this old, 0 = wait for the next (60)
     \\  (fixation filter only:)
     \\  --radius-deg DEG          a sample this close to the fixation joins it (1.5)
     \\  --deadband-deg DEG        within a fixation, move only when the median drifts this far (0.4)
@@ -1033,6 +1097,8 @@ pub fn main() u8 {
             opts.ease.saccade_tau_ms = parseF0(&args, a) orelse return 2;
         } else if (std.mem.eql(u8, a, "--first-tau-ms") and mode == .serve) {
             opts.ease.first_tau_ms = parseF0(&args, a) orelse return 2;
+        } else if (std.mem.eql(u8, a, "--seed-max-age-ms") and mode == .serve) {
+            opts.seed_max_age_ms = parseF0(&args, a) orelse return 2;
         } else if (std.mem.eql(u8, a, "--follow-timeout-ms") and mode == .serve) {
             opts.follow_timeout_ms = @intFromFloat(@min(3600e3, parseF(&args, a) orelse return 2));
         } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {

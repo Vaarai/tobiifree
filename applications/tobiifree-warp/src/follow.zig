@@ -182,8 +182,7 @@ pub const EaseParams = struct {
 };
 
 pub const Curve = enum {
-    /// Cubic ease-in-out: slow start (a tap lifting early barely moved the
-    /// cursor), soft landing.
+    /// Cubic ease-in-out: slow start, soft landing.
     inout,
     /// Quadratic ease-in: slow start, full speed at the target.
     in,
@@ -256,6 +255,22 @@ pub const NotifyOnce = struct {
     }
 };
 
+/// Release (key up / finger lifted) while a decided move is still under
+/// way: once the follow has decided a real move, the touch is a jump and
+/// must complete, never stop half-way (the keyboard has been told it moved,
+/// so the touch will not click). `in_flight`: the glide's target, or the
+/// easing's while it has not arrived; null when nothing is under way.
+/// The landing is that target plus what the person moved the pointer since
+/// we last set it (`cursor` − `last_sent`; null `cursor`: unknown, none),
+/// so a trackpad motion already started carries on from the landing.
+/// Null: nothing to land (no decided move, or already arrived).
+pub fn releaseLanding(decided: bool, in_flight: ?[2]f64, last_sent: [2]f64, cursor: ?[2]f64) ?[2]f64 {
+    if (!decided) return null;
+    const to = in_flight orelse return null;
+    const c = cursor orelse last_sent;
+    return .{ @round(to[0] + c[0] - last_sent[0]), @round(to[1] + c[1] - last_sent[1]) };
+}
+
 /// MAGIC-pointing gate: is `target` more than `min_deg` of visual angle away
 /// from the cursor at `cur` (both global logical px)? `mm_per_px`: physical
 /// size of a logical pixel on the tracker's screen; `view_mm`: eye distance.
@@ -266,6 +281,18 @@ pub fn farEnough(cur: [2]f64, target: [2]f64, mm_per_px: [2]f64, view_mm: f64, m
     const dy = (target[1] - cur[1]) * mm_per_px[1];
     const v = if (view_mm > 0) view_mm else 650;
     return std.math.radiansToDegrees(std.math.atan2(@sqrt(dx * dx + dy * dy), v)) > min_deg;
+}
+
+/// Device-filter follow start: the newest sample of `ring` (filtered gaze,
+/// valid samples only) if it is at most `max_age_ms` old at `now_ns`, so a
+/// rest shorter than the sample period still moves the cursor. Null: no
+/// sample, too old, from the future (clock mix-up), or `max_age_ms` <= 0.
+pub fn seedPick(ring: *const select.Ring, now_ns: i64, max_age_ms: f64) ?select.Sample {
+    if (!(max_age_ms > 0) or ring.len() == 0) return null;
+    const s = ring.back(0);
+    const age_ms = @as(f64, @floatFromInt(now_ns - s.t_ns)) / 1e6;
+    if (age_ms < 0 or age_ms > max_age_ms) return null;
+    return s;
 }
 
 pub const StopReason = enum { release, timeout, daemon_lost, move_failed, superseded, exiting };
@@ -509,6 +536,46 @@ test "notify once: first real move only, not when nothing moves, never dry or di
     try testing.expect(!d.take(.{ 0, 0 }, .{ 500, 500 }));
     var off = NotifyOnce{ .enabled = false, .dry = false };
     try testing.expect(!off.take(.{ 0, 0 }, .{ 500, 500 }));
+}
+
+test "seed pick: newest valid sample if fresh enough" {
+    var r = select.Ring{};
+    try testing.expectEqual(@as(?select.Sample, null), seedPick(&r, 1000 * MS, 60));
+    r.push(sm(900, 0.2, 0.2));
+    r.push(sm(970, 0.6, 0.4));
+    const s = seedPick(&r, 1000 * MS, 60).?;
+    try testing.expectEqual(@as(f64, 0.6), s.x);
+    try testing.expectEqual(@as(i64, 970 * MS), s.t_ns);
+    // Exactly at the limit: still taken; one ms past: not.
+    try testing.expect(seedPick(&r, 1030 * MS, 60) != null);
+    try testing.expectEqual(@as(?select.Sample, null), seedPick(&r, 1031 * MS, 60));
+    // Never an older sample when the newest is stale.
+    try testing.expectEqual(@as(?select.Sample, null), seedPick(&r, 1100 * MS, 60));
+    // Disabled, or a sample stamped after now.
+    try testing.expectEqual(@as(?select.Sample, null), seedPick(&r, 1000 * MS, 0));
+    try testing.expectEqual(@as(?select.Sample, null), seedPick(&r, 960 * MS, 60));
+    r.clear();
+    try testing.expectEqual(@as(?select.Sample, null), seedPick(&r, 1000 * MS, 60));
+}
+
+test "release landing: a decided glide completes, with the person's pointer delta" {
+    // Glide 100,100 → 900,500 stopped early at 130,115; the person has
+    // since moved the pointer by (+4, -2).
+    const l = releaseLanding(true, .{ 900, 500 }, .{ 130, 115 }, .{ 134, 113 }).?;
+    try testing.expectEqual(@as(f64, 904), l[0]);
+    try testing.expectEqual(@as(f64, 498), l[1]);
+    // Cursor unreadable: the target itself.
+    try testing.expectEqual(@as(f64, 900), releaseLanding(true, .{ 900, 500 }, .{ 130, 115 }, null).?[0]);
+    // No decided move (a tap): nothing moves.
+    try testing.expectEqual(@as(?[2]f64, null), releaseLanding(false, .{ 900, 500 }, .{ 130, 115 }, .{ 130, 115 }));
+    // Already arrived: nothing to land.
+    try testing.expectEqual(@as(?[2]f64, null), releaseLanding(true, null, .{ 900, 500 }, .{ 900, 500 }));
+    // With the Glide itself: stopped 30 ms into 100 ms, the target is `to`.
+    var g = Glide.start(.{ 100, 100 }, .{ 900, 500 }, 0, 100, .inout);
+    const mid = g.at(30 * MS);
+    try testing.expect(mid[0] < 200);
+    g.retarget(.{ 880, 520 }, 50 * MS);
+    try testing.expectEqual(@as(f64, 880), releaseLanding(true, g.to, mid, mid).?[0]);
 }
 
 test "session timeout and stats" {

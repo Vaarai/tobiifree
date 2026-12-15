@@ -63,9 +63,16 @@ follow. `--timeout-ms MS` overrides the server's auto-stop for this follow
 counts the moves, the samples within N° and the pointer moves by the person.
 
 `--glide-ms N`: a needed move glides from the cursor to the gaze over N ms
-instead of jumping (`--glide-curve inout`, cubic, by default; or `in`). Both
-curves start slowly, so a touch that turns out to be a tap and stops the
-follow early has barely moved the cursor. If the gaze target changes
+instead of jumping (`--glide-curve inout`, cubic, by default; or `in`).
+Once a follow has decided a real move (≥ 1 px; that is when `--notify-hid`
+tells the keyboard), the touch is a jump and completes: a release
+(`follow-stop`) during the glide lands the cursor at once at the glide's
+target plus whatever the person has moved the pointer since we last set it,
+so a trackpad motion already started carries on from the landing (the stop
+summary says `landed on release`). A touch either moves nothing and sends
+no notification (a tap clicks as usual), or makes a full jump; never half a
+glide with the click eaten. Other stops (timeout, daemon lost, superseded,
+exiting) leave the cursor where the glide was. If the gaze target changes
 mid-glide, the glide retargets with a continuous position and the same end
 time. Steps every `--glide-step-ms` (server option, 8 ms ≈ 120 Hz; a
 Hyprland move costs ~0.4 ms, measured 0.44 ms avg at 120 Hz, 0.31 ms at
@@ -113,8 +120,15 @@ Filter, `--follow-filter`:
   `--saccade-tau-ms` (0) to a new one, `--first-tau-ms` (60) first move.
   Stiller, but the dead zone felt uncomfortable in use.
 
-At follow start the monitor layout is read once (with `fixation`, the
-current fixation seeds the filter). The stop reply and the log give a
+At follow start the monitor layout is read once. With `fixation`, the
+current fixation seeds the filter. With `device`, the newest valid
+device-filtered sample seeds the follow if it is at most
+`--seed-max-age-ms` old (60 ms, about two sample periods; 0: off): it goes
+through the same min distance gate, glide and HID notification as any
+sample, so a rest shorter than the ~30 ms sample period still moves the
+cursor instead of ending before the first sample. Older samples are not
+used (the eye may have moved since). The start reply and the stop summary
+say the seed's age and whether it moved the cursor. The stop reply and the log give a
 summary: updates, moves, time to the first move, Hyprland move cost. Live,
 `device` at 33 Hz: 33 moves/s, 0.54 ms avg / 0.87 ms max per move, sample
 arrival → cursor moved 0.54 ms (Hyprland's socket takes one request per
